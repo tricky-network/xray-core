@@ -147,8 +147,17 @@ func IPv4Address(ip [4]byte) Address {
 	return ipv4Address(ip)
 }
 
+func isIPv4MappedIPv6(ip [16]byte) bool {
+	return ip[0]|ip[1]|ip[2]|ip[3]|ip[4]|ip[5]|ip[6]|ip[7]|ip[8]|ip[9] == 0 &&
+		ip[10] == 0xff && ip[11] == 0xff
+}
+
 // IPv6Address creates an IPv6 address without converting through a byte slice.
+// IPv4-mapped IPv6 addresses are normalized to IPv4, matching IPAddress.
 func IPv6Address(ip [16]byte) Address {
+	if isIPv4MappedIPv6(ip) {
+		return ipv4Address{ip[12], ip[13], ip[14], ip[15]}
+	}
 	return ipv6Address(ip)
 }
 
@@ -159,14 +168,53 @@ func AddressToNetIPAddr(address Address) (netip.Addr, bool) {
 	case ipv4Address:
 		return netip.AddrFrom4([4]byte(address)), true
 	case ipv6Address:
-		return netip.AddrFrom16([16]byte(address)), true
+		return netip.AddrFrom16([16]byte(address)).Unmap(), true
 	default:
 		if provider, ok := address.(interface{ NetIPAddr() netip.Addr }); ok {
 			ip := provider.NetIPAddr()
-			return ip, ip.IsValid()
+			if !ip.IsValid() {
+				return netip.Addr{}, false
+			}
+			return ip.Unmap(), true
 		}
 		return netip.Addr{}, false
 	}
+}
+
+// AddressEqual reports whether a and b are the same address, whatever types
+// hold them. Packet buffers keep UDP addresses in their own types, which never
+// compare equal with == to the values this package creates.
+func AddressEqual(a, b Address) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if a.Family() != b.Family() {
+		return false
+	}
+	if a.Family().IsDomain() {
+		return a.Domain() == b.Domain()
+	}
+	if ipA, ok := AddressToNetIPAddr(a); ok {
+		if ipB, ok := AddressToNetIPAddr(b); ok {
+			return ipA == ipB
+		}
+	}
+	return a.IP().Equal(b.IP())
+}
+
+// OwnedAddress returns an address equal to a that shares no memory with it.
+// Packet buffers keep UDP addresses in pooled storage that the next packet
+// reuses; a copy that outlives the packet needs its own. The values this
+// package creates own their memory and are returned as they are.
+func OwnedAddress(a Address) Address {
+	switch a.(type) {
+	case nil, ipv4Address, ipv6Address, domainAddress:
+		return a
+	}
+	if a.Family().IsDomain() {
+		return DomainAddress(strings.Clone(a.Domain()))
+	}
+	return IPAddress(a.IP())
 }
 
 // DomainAddress creates an Address with given domain.

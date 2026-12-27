@@ -7,10 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol/quic"
+	"github.com/xtls/xray-core/common/session"
 )
 
 // withoutPadding returns a captured datagram without the zero padding that
@@ -74,7 +75,7 @@ func TestSniffQUICEndsOnShortFirstInitialDatagram(t *testing.T) {
 			link := &countingReader{datagramReader: datagramReader{datagrams: tt.datagrams}}
 			reader := newTestCachedReader(t, link)
 			ctx := snifferContext()
-			result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx))
+			result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(nil))
 			if err == nil {
 				t.Fatalf("sniff() = %s %q, want no server name", result.Protocol(), result.Domain())
 			}
@@ -118,7 +119,7 @@ func TestSniffQUICEndsOnDatagramsProxiesMayDrop(t *testing.T) {
 			link := &countingReader{datagramReader: datagramReader{datagrams: tt.datagrams}}
 			reader := newTestCachedReader(t, link)
 			ctx := snifferContext()
-			result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx))
+			result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(nil))
 			switch {
 			case tt.domain == "" && err == nil:
 				t.Fatalf("sniff() = %s %q, want no server name", result.Protocol(), result.Domain())
@@ -173,7 +174,7 @@ func TestSniffQUICReadsTheDatagramsTheOutboundSends(t *testing.T) {
 	buffers := [][]byte{merged[:8192], merged[8192:]}
 	reader := newTestCachedReader(t, &bufferReader{buffers: buffers})
 	ctx := snifferContext()
-	result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx))
+	result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(nil))
 	if err == nil {
 		t.Fatalf("sniff() = %s %q, want no server name", result.Protocol(), result.Domain())
 	}
@@ -197,27 +198,27 @@ func TestSniffQUICReadsTheDatagramsTheOutboundSends(t *testing.T) {
 // sniffed by the other sniffers through a wrapper, which must hand the QUIC
 // sniffer the datagrams apart as well.
 func TestFakeDNSThenOthersSniffsQUICDatagramsApart(t *testing.T) {
-	inRange := protocolSnifferWithMetadata{
-		protocolSniffer: func(ctx context.Context, _ []byte) (SniffResult, error) {
-			yes := true
-			ctx.Value(ipAddressInRange).(*ipAddressInRangeOpt).addressInRange = &yes
-			return nil, common.ErrNoClue
-		},
-		metadataSniffer: true,
-	}
-	wrapper, err := newFakeDNSThenOthers(context.Background(), inRange, defaultProtocolSniffers[:])
-	if err != nil {
-		t.Fatal(err)
-	}
+	wrapper := newFakeDNSThenOthers(inPoolFakeDNS{}, defaultProtocolSniffers[:])
 	// Concatenated, the datagrams name aioquic.sniff.test, whose Initial
 	// packet comes in a short datagram.
 	aioquic := withoutPadding(t, readQUICCorpus(t, "quic-aioquic1.2", 1)[0], 673)
 	datagrams := [][]byte{aioquic, readQUICCorpus(t, "quic-ngtcp2-1.11", 1)[0]}
-	result, err := wrapper.datagramSniffer(context.Background(), bytes.Join(datagrams, nil), datagrams)
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+		Target: net.UDPDestination(net.ParseAddress("198.18.0.1"), 443),
+	}})
+	result, err := wrapper.datagramSniffer(ctx, bytes.Join(datagrams, nil), datagrams)
 	if err == nil {
 		t.Fatalf("sniffed %q, want no server name", result.Domain())
 	}
 }
+
+// inPoolFakeDNS places every address in its pool and knows no domain for any.
+type inPoolFakeDNS struct{}
+
+func (inPoolFakeDNS) GetFakeIPForDomain(string) []net.Address              { return nil }
+func (inPoolFakeDNS) GetDomainFromFakeDNS(net.Address) string              { return "" }
+func (inPoolFakeDNS) IsIPInIPPool(net.Address) bool                        { return true }
+func (inPoolFakeDNS) GetFakeIPForDomain3(string, bool, bool) []net.Address { return nil }
 
 // The dispatcher hands the QUIC sniffer each datagram whole and apart, however
 // long, longer than quic-go reads one included: Chrome's first two datagrams
@@ -238,7 +239,7 @@ func TestSniffQUICKeepsLongDatagramsWhole(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			reader := newTestCachedReader(t, &datagramReader{datagrams: slices.Clone(tt.datagrams)})
 			ctx := snifferContext()
-			result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx))
+			result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(nil))
 			if err != nil || result.Protocol() != "quic" || result.Domain() != "chrome.sniff.test" {
 				t.Fatalf("sniff() = (%v, %v), want quic chrome.sniff.test", result, err)
 			}
@@ -310,5 +311,48 @@ func TestCachedReaderLendsTheDatagramsOfThePayload(t *testing.T) {
 		if !bytes.Equal(lent[i], datagrams[i]) {
 			t.Fatalf("datagram %d is lent other than it was cached", i)
 		}
+	}
+}
+
+// A payload of several buffers holds no more than the scratch, so a first
+// buffer longer than it was lent with none: the QUIC sniffer then got no
+// datagram and waited out its window, where it would name no server at once
+// for one longer than quic.MaxProxiedDatagram. The cached reader lends the
+// first buffer, however long.
+func TestCachedReaderLendsAFirstDatagramLongerThanThePayload(t *testing.T) {
+	datagrams := [][]byte{bytes.Repeat([]byte{1}, 40000), []byte("next")}
+	reader := newTestCachedReader(t, &datagramReader{datagrams: slices.Clone(datagrams)})
+	var payload []byte
+	for range datagrams {
+		var err error
+		if payload, err = reader.Cache(time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(payload) >= len(datagrams[0]) {
+		t.Fatalf("the payload holds %d bytes; the test needs the first datagram cut", len(payload))
+	}
+	lent := reader.Datagrams()
+	if len(lent) != 1 || !bytes.Equal(lent[0], datagrams[0]) {
+		t.Fatalf("the cached reader lends %d datagrams, want the first whole", len(lent))
+	}
+}
+
+// With the first datagram lent, the sniffers judge such a flow at once: the
+// QUIC sniffer names no server for a datagram longer than
+// quic.MaxProxiedDatagram, and sniff returns the sniffers' verdict instead of
+// waiting out its window on a link that delivers nothing more.
+func TestSniffJudgesAFirstDatagramLongerThanThePayload(t *testing.T) {
+	link, writer := pipe.New(pipe.WithoutSizeLimit())
+	t.Cleanup(func() { writer.Close() })
+	first := buf.NewWithSize(40000)
+	first.Extend(40000)
+	if err := writer.WriteMultiBuffer(buf.MultiBuffer{first, buf.FromBytes([]byte("next"))}); err != nil {
+		t.Fatal(err)
+	}
+	reader := newTestCachedReader(t, link)
+	ctx := snifferContext()
+	if result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(nil)); err != errUnknownContent {
+		t.Fatalf("sniff() = (%v, %v), want the sniffers' verdict %v", result, err, errUnknownContent)
 	}
 }

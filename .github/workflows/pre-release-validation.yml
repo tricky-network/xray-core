@@ -58,8 +58,6 @@ jobs:
     permissions:
       contents: read
     env:
-      # Test what ships: release builds keep x/net's HTTP/2 pool (XTLS/Xray-core#6797).
-      GOFLAGS: -tags=http2legacy
       XRAY_E2E_YT_INTERFACE: yt
       XRAY_E2E_YT_IPV6: fd00:7872:6179::1
       XRAY_STRUCTURAL_SOAK_SECONDS: 1800
@@ -99,7 +97,7 @@ jobs:
           test -s resources/geosite.dat
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           check-latest: true

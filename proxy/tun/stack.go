@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
-	"math"
 	"math/rand/v2"
 	gonet "net"
 	"net/netip"
@@ -83,6 +82,8 @@ type stack struct {
 	closed  bool
 	// opening is how many of conns wait for the answer to their SYN or SYN-ACK
 	opening atomic.Int32
+	// drops limits the log of the replies that writeUDP drops
+	drops net.DropLog
 	// fragments are the packets that are larger than a link on their way and come in parts.
 	// identification numbers the ones that leave like that: a counter for each of a few groups of destinations,
 	// each from a start of its own, so that no two of them that go one way meet, and no destination learns how much
@@ -148,6 +149,11 @@ func (s *stack) Close() error {
 	for _, u := range sockets {
 		u.queue.close()
 	}
+	// the UDP flows the other side opened are in neither conns nor sockets; end them too, or their
+	// dispatches and what they hold survive the instance
+	if s.udp != nil {
+		s.udp.closeAll()
+	}
 	return nil
 }
 
@@ -205,6 +211,9 @@ func (r *room) Read(b []byte) (int, error) {
 	return len(b), nil
 }
 
+// limitedBroadcast is 255.255.255.255, the IPv4 address of every host on the link.
+var limitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
 // Input implements Stack. Several tunnels may hand over their packets at once
 func (s *stack) Input(b []byte) {
 	s.input(b, 0)
@@ -213,8 +222,9 @@ func (s *stack) Input(b []byte) {
 // input takes a packet that is b and rest bytes after it, in the bufs that follow the one that b is in
 func (s *stack) input(b []byte, rest int) {
 	p, ok := parsePacket(b, rest)
-	if !ok || p.src.Is4In6() || p.dst.Is4In6() || p.src.IsLoopback() || p.dst.IsLoopback() || p.dst.IsUnspecified() || p.src.IsMulticast() {
-		// nothing comes from many at once, and an address that stands for this machine itself is not one
+	if !ok || p.src.Is4In6() || p.dst.Is4In6() || p.src.IsLoopback() || p.dst.IsLoopback() || p.dst.IsUnspecified() || p.src.IsMulticast() ||
+		p.dst.IsMulticast() || p.dst == limitedBroadcast {
+		// nothing comes from or goes to many at once, and an address that stands for this machine itself is not one
 		// that the other side of a tun can ask for. Nor is an IPv6 address that stands for an IPv4 one, which
 		// would be dialed as that: ::ffff:0.0.0.0 is this machine as well
 		return
@@ -429,8 +439,17 @@ func (s *stack) writeUDP(payload []byte, src net.Destination, dst net.Destinatio
 
 func (s *stack) sendUDP(payload []byte, src, dst netip.AddrPort) error {
 	srcIP, dstIP := src.Addr().Unmap(), dst.Addr().Unmap()
-	if !srcIP.IsValid() || srcIP.Is4() != dstIP.Is4() || len(payload) > math.MaxUint16-udpHeaderSize {
+	if !srcIP.IsValid() || srcIP.Is4() != dstIP.Is4() {
 		return errors.New("failed to write udp packet of ", len(payload), " bytes from ", src, " to ", dst)
+	}
+	// The outbounds hand a reply on whole, up to 65535 bytes: drop one whose
+	// length the 16-bit fields cannot state, and go on with the session. This
+	// also bounds what a socket of DialUDP sends.
+	if srcIP.Is4() && len(payload) > net.MaxUDPPayloadIPv4 || len(payload) > net.MaxUDPPayloadIPv6 {
+		if s.drops.Due() {
+			errors.LogDebug(s.ctx, "dropped a UDP reply of ", len(payload), " bytes, longer than an IP packet holds")
+		}
+		return nil
 	}
 	var b [ipv6HeaderSize + udpHeaderSize]byte
 	n := putIPHeader(b[:], protoUDP, srcIP, dstIP)

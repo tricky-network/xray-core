@@ -140,7 +140,7 @@ func (s *ServerSession) auth5(nMethod byte, reader io.Reader, writer io.Writer) 
 	return "", nil
 }
 
-func (s *ServerSession) handshake5(nMethod byte, reader io.Reader, writer net.Conn) (*protocol.RequestHeader, *TempUDPConn, error) {
+func (s *ServerSession) handshake5(ctx context.Context, nMethod byte, reader io.Reader, writer net.Conn) (*protocol.RequestHeader, *TempUDPConn, error) {
 	var (
 		username string
 		err      error
@@ -203,7 +203,7 @@ func (s *ServerSession) handshake5(nMethod byte, reader io.Reader, writer net.Co
 			// Use conn.LocalAddr() IP as remote address in the response by default
 			responseAddress = s.localAddress
 		}
-		udpHub, err := internet.ListenSystemPacket(context.Background(), &net.UDPAddr{IP: responseAddress.IP(), Port: 0}, nil)
+		udpHub, err := internet.ListenSystemUDP(ctx, &net.UDPAddr{IP: responseAddress.IP(), Port: 0}, nil)
 		if err != nil {
 			return nil, nil, errors.New("failed to create UDP listener").Base(err)
 		}
@@ -216,7 +216,7 @@ func (s *ServerSession) handshake5(nMethod byte, reader io.Reader, writer net.Co
 			expectedRemote.IP = request.Address.IP()
 			expectedRemote.Port = int(request.Port) // 0 is allowed
 		}
-		tempUDPConn = NewTempUDPConn(udpHub, writer, expectedRemote)
+		tempUDPConn = NewTempUDPConn(ctx, udpHub, writer, expectedRemote)
 	}
 	if err := writeSocks5Response(writer, statusSuccess, responseAddress, responsePort); err != nil {
 		common.CloseIfExists(tempUDPConn)
@@ -227,7 +227,7 @@ func (s *ServerSession) handshake5(nMethod byte, reader io.Reader, writer net.Co
 }
 
 // Handshake performs a Socks4/4a/5 handshake.
-func (s *ServerSession) Handshake(reader io.Reader, writer net.Conn) (*protocol.RequestHeader, *TempUDPConn, error) {
+func (s *ServerSession) Handshake(ctx context.Context, reader io.Reader, writer net.Conn) (*protocol.RequestHeader, *TempUDPConn, error) {
 	buffer := buf.StackNew()
 	if _, err := buffer.ReadFullFrom(reader, 2); err != nil {
 		buffer.Release()
@@ -243,7 +243,7 @@ func (s *ServerSession) Handshake(reader io.Reader, writer net.Conn) (*protocol.
 		header, err := s.handshake4(cmd, reader, writer)
 		return header, nil, err
 	case socks5Version:
-		return s.handshake5(cmd, reader, writer)
+		return s.handshake5(ctx, cmd, reader, writer)
 	default:
 		return nil, nil, errors.New("unknown Socks version: ", version)
 	}
@@ -373,10 +373,14 @@ func EncodeUDPPacket(request *protocol.RequestHeader, data []byte) (*buf.Buffer,
 		b.Release()
 		return nil, err
 	}
-	// if data is too large, return an empty buffer (drop too big data)
+	// The readers hand a datagram on whole, up to 65535 bytes: one that does
+	// not fit a regular buffer with its header takes a buffer of its size,
+	// where an empty packet went out in its place.
 	if b.Available() < int32(len(data)) {
-		b.Clear()
-		return b, nil
+		large := buf.NewWithSize(b.Len() + int32(len(data)))
+		common.Must2(large.Write(b.Bytes()))
+		b.Release()
+		b = large
 	}
 	common.Must2(b.Write(data))
 	return b, nil
@@ -384,15 +388,20 @@ func EncodeUDPPacket(request *protocol.RequestHeader, data []byte) (*buf.Buffer,
 
 type UDPReader struct {
 	Reader io.Reader
+	// datagrams reads Reader, a UDP socket, and drops a packet longer than a
+	// read takes, which it would pass on cut as a whole datagram
+	datagrams *buf.DatagramReader
 }
 
 func (r *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	buffer := buf.New()
-	_, err := buffer.ReadFrom(r.Reader)
+	if r.datagrams == nil {
+		r.datagrams = &buf.DatagramReader{Reader: r.Reader}
+	}
+	mb, err := r.datagrams.ReadMultiBuffer()
 	if err != nil {
-		buffer.Release()
 		return nil, err
 	}
+	buffer := mb[0]
 	u, err := DecodeUDPPacket(buffer)
 	if err != nil {
 		buffer.Release()
@@ -406,6 +415,7 @@ func (r *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 type UDPWriter struct {
 	Writer  io.Writer
 	Request *protocol.RequestHeader
+	drops   net.DropLog
 }
 
 func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -428,8 +438,16 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			buf.ReleaseMulti(mb)
 			return err
 		}
+		size := packet.Len()
 		_, err = w.Writer.Write(packet.Bytes())
 		packet.Release()
+		if net.IsMessageTooLong(err) {
+			// with its header, a whole datagram may not fit an IP packet
+			if w.drops.Due() {
+				errors.LogDebug(context.Background(), "dropped a UDP packet of ", size, " bytes that the socket refuses as too long")
+			}
+			continue
+		}
 		if err != nil {
 			buf.ReleaseMulti(mb)
 			return err

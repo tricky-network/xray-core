@@ -18,7 +18,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
 	"golang.org/x/net/http2"
 )
 
@@ -68,7 +67,7 @@ type captureLinkWriterDispatcher struct {
 	writer chan buf.Writer
 }
 
-func (d *captureLinkWriterDispatcher) DispatchLink(_ context.Context, _ X.Destination, link *transport.Link) error {
+func (d *captureLinkWriterDispatcher) DispatchLink(_ context.Context, _ X.Destination, link *buf.Link) error {
 	d.writer <- link.Writer
 	return nil
 }
@@ -180,9 +179,10 @@ func TestServiceAcceptsH2MuxUDPStream(t *testing.T) {
 	}
 }
 
+// An H2MUX carrier at its pending-handshake cap gets 503 for the next stream.
 func TestServiceBoundsH2MuxPendingHandshakes(t *testing.T) {
 	service := NewService(&echoDispatcher{target: make(chan X.Destination, 1)})
-	service.maxPendingHandshakes = 1
+	service.carrierPendingHandshakes = 1
 	client, closeCarrier := startH2MuxService(t, service, []byte{0, 2})
 	defer closeCarrier()
 
@@ -334,7 +334,7 @@ func TestServiceH2MuxBoundsInitialResponseFlush(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 	service := NewService(&handshakeBenchmarkDispatcher{echoDispatcher: &echoDispatcher{target: make(chan X.Destination, 1)}})
-	service.handleH2MuxStream(writer, request, server, newServerBrutalController(request.Context(), service.setBrutalOptions), session.PresenceScope{})
+	service.handleH2MuxStream(writer, request, server, testServiceCarrier(t, server), newServerBrutalController(request.Context(), service.setBrutalOptions), session.PresenceScope{})
 
 	writer.mu.Lock()
 	flushHadDeadline := writer.flushHadDeadline
@@ -364,7 +364,7 @@ func TestServiceH2MuxRejectsWriteAfterHandlerReturns(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 
-	service.handleH2MuxStream(response, request, server, newServerBrutalController(request.Context(), service.setBrutalOptions), session.PresenceScope{})
+	service.handleH2MuxStream(response, request, server, testServiceCarrier(t, server), newServerBrutalController(request.Context(), service.setBrutalOptions), session.PresenceScope{})
 	response.finish()
 	err, panicValue := writeCaptured(<-dispatcher.writer, []byte("late tail"))
 	if panicValue != nil {

@@ -145,9 +145,6 @@ gain a permanent regression test before the fix.
 ## Required test tiers
 
 Run the narrowest applicable tier after every edit, then expand before handoff.
-Export `GOFLAGS=-tags=http2legacy` first so tests, and the binaries they build,
-match the release. An explicit `-tags` replaces the tags in `GOFLAGS`, so add
-`http2legacy` to it.
 
 Give every `go test` an explicit `-timeout`; a hang otherwise costs 5-10
 minutes. While iterating, add `-short` where the package supports it (the
@@ -172,9 +169,9 @@ go test -gcflags=all=-d=checkptr=2 \
   ./transport/internet/reality ./proxy ./proxy/vless/inbound \
   ./proxy/vless/outbound -count=1 -timeout 300s
 go vet ./transport/internet/reality ./proxy ./proxy/vless/...
-go test -tags 'integration http2legacy' ./common/singmux \
+go test -tags integration ./common/singmux \
   -run '^TestVLESSTCPProcessMatrix/' -count=3 -timeout 20m -v
-go test -tags 'integration http2legacy' ./common/singmux \
+go test -tags integration ./common/singmux \
   -run '^TestVLESSTCPHeaderSharesTLSRecordWithFirstPayload$' -count=1 \
   -timeout 10m -v
 ```
@@ -186,11 +183,11 @@ header shares a TLS record with the first payload in all four modes.
 ### SMUX
 
 ```sh
-go test ./common/singmux/... ./common/mux ./app/proxyman/outbound ./infra/conf \
+go test ./common/singmux/... ./proxy/vless/multiplex ./app/proxyman/outbound ./infra/conf \
   -timeout 300s
-go test -race ./common/singmux/... ./common/mux -timeout 300s
+go test -race ./common/singmux/... ./proxy/vless/multiplex -timeout 300s
 go test -cover ./common/singmux/internal/mplsmux -timeout 300s
-go test -tags 'integration http2legacy' ./common/singmux \
+go test -tags integration ./common/singmux \
   -run '^TestSMUXProcessInteropMatrix$' -count=1 -timeout 20m -v
 ```
 
@@ -210,8 +207,8 @@ Run the stress, reconnect, performance, and 50-cycle hardening commands from
 
 ## Linux server and network gates
 
-- Build Linux/amd64 with `CGO_ENABLED=0`, `GOAMD64=v1`, `-trimpath`,
-  `-tags http2legacy`, and the release linker flags. Verify `file`,
+- Build Linux/amd64 with `CGO_ENABLED=0`, `GOAMD64=v1`, `-trimpath`, and
+  the release linker flags. Verify `file`,
   `sha256sum`, and `go version -m`.
 - For load work, test TLS/no-flow, TLS/Vision, REALITY/no-flow, and
   REALITY/Vision independently. Record throughput, p50/p95/p99 latency, CPU,
@@ -300,7 +297,7 @@ every other rule in this file still applies to it.
 | --- | --- | --- |
 | `second-opinion` | GPT-6.2-Sol | T3 `delegate_task` |
 | `code-reviewer` | GPT-6.2-Sol | T3 `delegate_task` with `"role": "review"` |
-| `explorer` | Claude Haiku 5.5 | Agent tool `explorer` |
+| `explorer` | Google Gemini 4 Hydrogen (`medium`) | T3 `delegate_task` (`antigravity`) / `agy` CLI |
 
 Dispatch both GPT roles with these `delegate_task` parameters:
 
@@ -361,10 +358,22 @@ Hand it mechanical work whose result needs no judgement: running a test,
 build, or gate command; locating files or symbols; collecting simple facts;
 and many independent cheap checks or generations, fanned out in parallel. The
 brief names the exact commands or questions and any path the explorer may
-write. `.claude/agents/explorer.md` sets its model, tools, and how it runs and
-reports; the implementer interprets the results. Send each follow-up to a
-fresh explorer; a resumed one can exhaust its context. Parallel explorers
-never overlap a timed benchmark.
+write. Dispatch it on Google Gemini 4 Hydrogen (`gemini-4-hydrogen` at
+`medium`):
+
+- T3 Code: `delegate_task` with `target.providerInstanceId: "antigravity"`,
+  `target.model: "gemini-4-hydrogen"`, and
+  `target.options: {"thought_level": "medium"}`.
+- CLIProxy: `gemini-4-hydrogen-medium`.
+- Outside T3: `agy --print --model gemini-4-hydrogen --effort medium --mode plan`.
+
+Do not use `gemini-helium*` or `claude-haiku-5-5` for this role.
+`.claude/agents/explorer.md` defines its instructions, tools, and how it runs
+and reports (its `model: haiku` frontmatter is only for native Claude Code
+`Agent` compatibility, which accepts only Claude model families). The
+implementer interprets the results. Send each follow-up to a fresh explorer; a
+resumed one can exhaust its context. Parallel explorers never overlap a timed
+benchmark.
 
 ## Definition of done
 

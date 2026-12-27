@@ -16,7 +16,7 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/apernet/quic-go/quicvarint"
-	"github.com/xtls/xray-core/common"
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -30,6 +30,7 @@ import (
 type httpHandler struct {
 	sync.Mutex
 
+	ctx         context.Context
 	validator   *account.Validator
 	config      *Config
 	masqHandler http.Handler
@@ -55,7 +56,8 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 		}
 
 		auth := r.Header.Get(RequestHeaderAuth)
-		down, _ := strconv.ParseUint(r.Header.Get(CommonHeaderCCRX), 10, 64)
+		remote_rx, _ := strconv.ParseUint(r.Header.Get(CommonHeaderCCRX), 10, 64)
+		tx := h.quicParams.BrutalUp
 
 		var user *protocol.MemoryUser
 		var ok bool
@@ -70,16 +72,30 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 			h.user = user
 
 			conn := h.conn
+			if user != nil {
+				// The connection is authenticated once, so a removal of
+				// its user closes it (docs/FORK.md). The registration ends
+				// with the connection.
+				if a, isAccount := user.Account.(*account.MemoryAccount); isAccount && a.Ctx != nil {
+					stop := context.AfterFunc(a.Ctx, func() {
+						_ = conn.CloseWithError(closeErrCodeUserRemoved, "")
+					})
+					context.AfterFunc(conn.Context(), func() { stop() })
+				}
+			}
 			quicParams := h.quicParams
 			switch quicParams.Congestion {
 			case "reno":
 			case "bbr":
 				congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 			case "", "brutal":
-				if quicParams.BrutalUp == 0 || down == 0 {
+				if remote_rx == 0 {
 					congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 				} else {
-					congestion.UseBrutal(conn, min(quicParams.BrutalUp, down), quicParams.BrutalDisableLossCompensation)
+					if tx > 0 {
+						remote_rx = min(remote_rx, tx)
+					}
+					congestion.UseBrutal(conn, remote_rx, quicParams.BrutalDisableLossCompensation)
 				}
 			case "force-brutal":
 				congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
@@ -89,12 +105,12 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 
 			if h.validator != nil {
 				udpSM := &udpSessionManager{
+					ctx:  ContextWithUser(h.ctx, h.user),
 					conn: h.conn,
 					m:    newUDPSessionMap(),
 
 					addConn:        h.addConn,
 					udpIdleTimeout: time.Duration(h.config.UdpIdleTimeout) * time.Second,
-					user:           h.user,
 					physicalPeer:   h.conn.RemoteAddr(),
 				}
 				go udpSM.clean()
@@ -119,7 +135,13 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	if err != nil || !h.auth {
+	if err != nil {
+		return false, nil
+	}
+	h.Lock()
+	auth, user := h.auth, h.user
+	h.Unlock()
+	if !auth {
 		return false, nil
 	}
 
@@ -129,13 +151,12 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 			return false, err
 		}
 
-		h.addConn(&interConn{
+		h.addConn(ContextWithUser(h.ctx, user), &interConn{
 			stream:       stream,
 			local:        h.conn.LocalAddr(),
 			remote:       h.conn.RemoteAddr(),
 			physicalPeer: h.conn.RemoteAddr(),
 
-			user: h.user,
 			lock: make(chan struct{}, 1),
 		})
 		return true, nil
@@ -150,6 +171,7 @@ var readStatelessResetKey = func(key []byte) error {
 }
 
 type Listener struct {
+	ctx         context.Context
 	validator   *account.Validator
 	config      *Config
 	masqHandler http.Handler
@@ -166,7 +188,10 @@ type Listener struct {
 }
 
 func (l *Listener) handleClient(conn *quic.Conn) {
+	clientCtx, cancel := xctx.ContextWithParents(l.ctx, conn.Context())
+	defer cancel()
 	handler := &httpHandler{
+		ctx:         clientCtx,
 		validator:   l.validator,
 		config:      l.config,
 		masqHandler: l.masqHandler,
@@ -185,10 +210,10 @@ func (l *Listener) handleClient(conn *quic.Conn) {
 func (l *Listener) keepAccepting() {
 	defer close(l.acceptDone)
 	for {
-		conn, err := l.listener.Accept(context.Background())
+		conn, err := l.listener.Accept(l.ctx)
 		if err != nil {
-			if err != quic.ErrServerClosed {
-				errors.LogErrorInner(context.Background(), err, "failed to serve hysteria")
+			if err != quic.ErrServerClosed && l.ctx.Err() == nil {
+				errors.LogErrorInner(l.ctx, err, "failed to serve hysteria")
 			}
 			break
 		}
@@ -235,7 +260,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	case "", "404":
 		masqHandler = http.NotFoundHandler()
 	case "file":
-		masqHandler = http.FileServer(http.Dir(config.MasqFile))
+		masqHandler = rejectConnect(http.FileServer(http.Dir(config.MasqFile)))
 	case "proxy":
 		u, err := url.Parse(config.MasqUrl)
 		if err != nil {
@@ -283,12 +308,12 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 			Transport:  transport,
 			BufferPool: newMasqueradeProxyBufferPool(),
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-				errors.LogErrorInner(context.Background(), err, "HTTP reverse proxy error")
+				errors.LogErrorInner(ctx, err, "HTTP reverse proxy error")
 				w.WriteHeader(http.StatusBadGateway)
 			},
 		}
 	case "string":
-		masqHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		masqHandler = rejectConnect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			for k, v := range config.MasqStringHeaders {
 				w.Header().Set(k, v)
 			}
@@ -298,7 +323,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 				w.WriteHeader(http.StatusOK)
 			}
 			_, _ = w.Write([]byte(config.MasqString))
-		})
+		}))
 	default:
 		return nil, errors.New("unknown masq type")
 	}
@@ -342,13 +367,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		quicConfig.MaxIncomingStreams = 1024
 	}
 
-	var pktConn net.PacketConn
-	var err error
-	if streamSettings.FinalMask != nil {
-		pktConn, err = streamSettings.FinalMask.ListenPacket(context.Background(), &net.UDPAddr{IP: address.IP(), Port: int(port)})
-	} else {
-		pktConn, err = internet.ListenSystemPacket(context.Background(), &net.UDPAddr{IP: address.IP(), Port: int(port)}, streamSettings.SocketSettings)
-	}
+	pktConn, err := streamSettings.FinalMask.ListenUDP(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
 	if err != nil {
 		return nil, err
 	}
@@ -372,6 +391,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	}
 
 	l := &Listener{
+		ctx:         ctx,
 		validator:   validator,
 		config:      config,
 		masqHandler: masqHandler,
@@ -389,8 +409,20 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	return l, nil
 }
 
-func init() {
-	common.Must(internet.RegisterTransportListener(protocolName, Listen))
+// rejectConnect answers CONNECT with 405, as a web server that is no forward
+// proxy does: the string and file masquerades ignore the method, and their
+// 200 reads as an established tunnel to a prober (Hysteria 2.14.1,
+// apernet/hysteria#1744). The proxy masquerade answers 502 with an empty body
+// whatever the site would say: httputil.ReverseProxy refuses CONNECT before it
+// dials and calls its error handler, as in Hysteria 2.14.1.
+func rejectConnect(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // validateUnixMasqueradeURL accepts the masquerade proxy URLs Hysteria 2.12.2

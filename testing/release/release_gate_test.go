@@ -3,17 +3,12 @@ package release
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestStructuralPresenceReleaseGateContract(t *testing.T) {
-	_, sourceFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("source path unavailable")
-	}
-	root := filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "..", ".."))
+	root := repositoryRoot(t)
 	structuralGate := filepath.Join(root, "testing", "release", "structural_presence.sh")
 	assertFileContains(t, structuralGate, []string{
 		"GOFUMPT_VERSION=v0.11.0",
@@ -23,7 +18,7 @@ func TestStructuralPresenceReleaseGateContract(t *testing.T) {
 		"go test -timeout 2h -race ./...",
 		"go test -timeout 2h -gcflags=all=-d=checkptr=2 ./...",
 		"TestSMUXProcessInteropMatrix|TestH2MUXProcessInteropMatrix",
-		"TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestReverseVersionSkew|TestWireGuardVersionSkew",
+		"TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestWireGuardVersionSkew",
 		"TestSevenThousandExactOwnersEndAtZero",
 		"XRAY_SMUX_STRESS_CYCLES=50",
 		"XRAY_SMUX_STRESS_TCP_STREAMS=16",
@@ -31,7 +26,7 @@ func TestStructuralPresenceReleaseGateContract(t *testing.T) {
 		"XRAY_STRUCTURAL_SOAK_SECONDS",
 		"mixed-path soak cycle",
 		"TestSMUXProcessInteropMatrix|TestH2MUXProcessInteropMatrix)$",
-		"TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestReverseVersionSkew|TestWireGuardVersionSkew)$",
+		"TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestWireGuardVersionSkew)$",
 		"XRAY_NATIVE_LINUX_RELEASE must be 1",
 		"GOAMD64=v1",
 		"go version -m",
