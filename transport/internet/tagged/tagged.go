@@ -14,6 +14,13 @@ type DialFunc func(ctx context.Context, dispatcher routing.Dispatcher, dest net.
 
 var Dialer DialFunc = DialTaggedOutbound
 
+type cancelCloser context.CancelFunc
+
+func (c cancelCloser) Close() error {
+	c()
+	return nil
+}
+
 func DialTaggedOutbound(ctx context.Context, dispatcher routing.Dispatcher, dest net.Destination, tag string) (net.Conn, error) {
 	if dispatcher == nil {
 		return nil, errors.New("dispatcher is required for tagged dialing")
@@ -24,8 +31,10 @@ func DialTaggedOutbound(ctx context.Context, dispatcher routing.Dispatcher, dest
 	ctx = session.ContextWithContent(ctx, content)
 	ctx = session.SetForcedOutboundTagToContext(ctx, tag)
 
-	r, err := dispatcher.Dispatch(ctx, dest)
+	dispatchCtx, cancel := context.WithCancel(ctx)
+	r, err := dispatcher.Dispatch(dispatchCtx, dest)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	var readerOpt cnc.ConnectionOption
@@ -34,5 +43,9 @@ func DialTaggedOutbound(ctx context.Context, dispatcher routing.Dispatcher, dest
 	} else {
 		readerOpt = cnc.ConnectionOutputMultiUDP(r.Reader)
 	}
-	return cnc.NewConnection(cnc.ConnectionInputMulti(r.Writer), readerOpt), nil
+	return cnc.NewConnection(
+		cnc.ConnectionInputMulti(r.Writer),
+		readerOpt,
+		cnc.ConnectionOnClose(cancelCloser(cancel)),
+	), nil
 }

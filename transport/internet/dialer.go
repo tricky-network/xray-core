@@ -83,6 +83,13 @@ func LookupForIP(ctx context.Context, domain string, strategy DomainStrategy, lo
 	return ips, err
 }
 
+type cancelCloser context.CancelFunc
+
+func (c cancelCloser) Close() error {
+	c()
+	return nil
+}
+
 func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.Handler) net.Conn {
 	errors.LogInfo(ctx, "redirecting request "+dst.String()+" to "+obt)
 	outbounds := session.OutboundsFromContext(ctx)
@@ -95,8 +102,13 @@ func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.H
 	ur, uw := pipe.New(pipe.OptionsFromContext(ctx)...)
 	dr, dw := pipe.New(pipe.OptionsFromContext(ctx)...)
 
-	// The returned connection owns the link after dialing, including transport reconnects.
-	go h.Dispatch(context.WithoutCancel(ctx), &buf.Link{Reader: ur, Writer: dw})
+	// The returned connection owns the link after dialing, including transport reconnects,
+	// so detach from the caller's dial context and cancel when the connection closes.
+	dispatchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	go func() {
+		defer cancel()
+		h.Dispatch(dispatchCtx, &buf.Link{Reader: ur, Writer: dw})
+	}()
 	var readerOpt cnc.ConnectionOption
 	if dst.Network == net.Network_TCP {
 		readerOpt = cnc.ConnectionOutputMulti(dr)
@@ -106,7 +118,7 @@ func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.H
 	nc := cnc.NewConnection(
 		cnc.ConnectionInputMulti(uw),
 		readerOpt,
-		cnc.ConnectionOnClose(common.ChainedClosable{uw, dw}),
+		cnc.ConnectionOnClose(common.ChainedClosable{uw, dw, cancelCloser(cancel)}),
 	)
 	return nc
 }
